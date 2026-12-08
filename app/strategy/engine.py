@@ -46,6 +46,8 @@ from app.strategy.recovery import (
     normalize_trade_strategy,
     normalize_trade_venues,
     recovery_entry_decision,
+    step_catch_due,
+    step_catch_price,
     step_limit_price,
     venue_codes,
 )
@@ -730,7 +732,9 @@ class HedgeEngine:
                 leg.status = "WAITING"
                 continue
             ask = self._step_ask(hedge, venue)
-            if started and step_limit_price(ask) is not None:
+            if step_catch_due(now, market_end) and step_catch_price(ask) is not None:
+                await self._buy_recovery_leg(hedge, venue, ask, catch=True)
+            elif started and step_limit_price(ask) is not None:
                 await self._buy_recovery_leg(hedge, venue, ask)
             elif self.settings.is_live:
                 await self._buy_recovery_leg(hedge, venue, ask, rest=True)
@@ -754,7 +758,7 @@ class HedgeEngine:
         hedge.status = "OPEN"
         self._stamp_position_candles(hedge)
         self._note_recovery_positions(hedge)
-        self.status_text = "limit 0.50 resting before the entry market opens"
+        self.status_text = self._step_limit_status(hedge, now)
         logger.info(
             "Hedge %s OPEN step limit %s shares=%.0f ends=%.0f PF %s | PM %s",
             hedge.id, direction.upper(), shares, market_end, hedge.pf_leg.status, hedge.pm_leg.status,
@@ -768,7 +772,9 @@ class HedgeEngine:
             return
         if now >= end:
             return
+        catch_due = step_catch_due(now, end)
         started = now >= end - 300.0
+        asks: list[str] = []
         for venue in ("pf", "pm"):
             if venue not in venue_codes(getattr(hedge, "venues", "both")):
                 continue
@@ -783,19 +789,59 @@ class HedgeEngine:
             order_id = str(leg.order_id or "")
             if leg.status == "SUBMITTED" and order_id and not order_id.startswith("paper-rest"):
                 await self._poll_recovery_order(hedge, venue)
+                if leg.status in ("FILLED", "PARTIAL") or float(leg.filled_shares or 0) > 0.5:
+                    continue
+            ask = self._step_ask(hedge, venue)
+            if ask is not None:
+                asks.append(f"{venue} {float(ask):.2f}")
+            if catch_due and step_catch_price(ask) is not None:
+                if not await self._release_step_rest(hedge, venue):
+                    continue
+                await self._buy_recovery_leg(hedge, venue, ask, catch=True)
                 continue
             if not started:
                 if self.settings.is_live and leg.status == "WAITING":
-                    await self._buy_recovery_leg(hedge, venue, self._step_ask(hedge, venue), rest=True)
+                    await self._buy_recovery_leg(hedge, venue, ask, rest=True)
                 continue
-            ask = self._step_ask(hedge, venue)
             if step_limit_price(ask) is None:
                 continue
             if order_id.startswith("paper-rest"):
                 leg.order_id = ""
                 leg.status = "WAITING"
             await self._buy_recovery_leg(hedge, venue, ask)
+        if self._step_limit_unfilled(hedge):
+            self.status_text = self._step_limit_status(hedge, now, asks)
         self._note_recovery_positions(hedge)
+
+    def _step_limit_status(self, hedge: Hedge, now: float, asks: Optional[list[str]] = None) -> str:
+        end = float(hedge.market_end or 0)
+        start = end - 300.0
+        left = int(round(start - now))
+        book = ", ".join(asks or [])
+        if not book:
+            quote = self._step_ask(hedge, "pf")
+            book = f"{float(quote):.2f}" if quote is not None else "n/a"
+        if step_catch_due(now, end):
+            return f"step catch at {book}, {max(left, 0)}s before the window"
+        return f"limit 0.50 resting, ask {book}, catch in {max(left - 5, 0)}s"
+
+    async def _release_step_rest(self, hedge: Hedge, venue: str) -> bool:
+        """Drop the resting 0.50 order so a higher ask can be paid instead."""
+        leg = hedge.pf_leg if venue == "pf" else hedge.pm_leg
+        order_id = str(leg.order_id or "")
+        if order_id and not order_id.startswith("paper-rest") and self.settings.is_live:
+            try:
+                if venue == "pf":
+                    await self.pf.cancel_order(order_id)
+                else:
+                    await self.pm.cancel_order(order_id)
+            except Exception as exc:
+                logger.warning("step catch cancel %s %s: %s", hedge.id, venue, exc)
+                return False
+        leg.order_id = ""
+        if leg.status == "SUBMITTED":
+            leg.status = "WAITING"
+        return True
 
     def _step_result_pending(self) -> bool:
         """A step recovery position is waiting for the official dollar result."""
@@ -1079,12 +1125,33 @@ class HedgeEngine:
             leg.status = "WAITING"
             leg.order_id = ""
 
-    async def _buy_recovery_leg(self, hedge: Hedge, venue: str, ask: Optional[float], *, rest: bool = False) -> None:
+    async def _buy_recovery_leg(
+        self,
+        hedge: Hedge,
+        venue: str,
+        ask: Optional[float],
+        *,
+        rest: bool = False,
+        catch: bool = False,
+    ) -> None:
         leg = hedge.pf_leg if venue == "pf" else hedge.pm_leg
         if leg.status in ("FILLED", "SUBMITTED", "PARTIAL") or float(leg.filled_shares or 0) > 0.5:
             return
         ceiling = float(getattr(hedge, "limit_ceiling", 0) or 0)
-        if ceiling > 0:
+        if catch:
+            px = step_catch_price(ask, cross=self.settings.is_live)
+            if px is None:
+                return
+            start = float(hedge.market_end or 0) - 300.0
+            logger.info(
+                "Hedge %s step catch %s ask=%.2f pay=%.2f %.0fs before start",
+                hedge.id,
+                leg.direction.upper(),
+                float(ask or 0),
+                px,
+                start - time.time(),
+            )
+        elif ceiling > 0:
             limited = step_limit_price(ask, ceiling) if ask else None
             if limited is None and not rest:
                 return
@@ -1118,6 +1185,8 @@ class HedgeEngine:
             logger.warning("RECOVERY %s %s failed: %s", hedge.id, venue, exc)
             return
         self._apply_fill(leg, fill)
+        if catch and fill.status == "SUBMITTED" and not leg.entry_price:
+            leg.entry_price = px
         if fill.status != "FILLED" and float(leg.filled_shares or 0) <= 0.5 and fill.status != "SUBMITTED":
             leg.status = "WAITING"
         logger.info(

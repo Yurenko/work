@@ -128,6 +128,32 @@ def step_limit_price(ask: Optional[float], ceiling: float = 0.50) -> Optional[fl
     return round(min(price, float(ceiling)), 2)
 
 
+# Buy the book if the 0.50 limit is still open this long before the window starts.
+STEP_CATCH_BEFORE_SEC = 5.0
+
+
+def step_catch_due(now: float, window_end: float, before: float = STEP_CATCH_BEFORE_SEC) -> bool:
+    """True from 5 seconds before the 5-minute window starts."""
+    start = float(window_end) - 300.0
+    return float(now) >= start - float(before)
+
+
+def step_catch_price(ask: Optional[float], *, cross: bool = False) -> Optional[float]:
+    """Price paid when the 0.50 limit did not fill before the window.
+
+    0.62 is taken. 0.99 is not: that book has already left the open.
+    A live order adds 0.02 so it crosses the ask.
+    """
+    if ask is None:
+        return None
+    price = float(ask)
+    if price <= 0.02 or price >= 0.97:
+        return None
+    if cross:
+        price = min(0.96, price + 0.02)
+    return round(price, 2)
+
+
 def normalize_trade_strategy(value: Optional[str]) -> str:
     """classic keeps the current hedge and recovery. step skips one market."""
     text = str(value or "").strip().lower()

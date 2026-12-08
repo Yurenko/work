@@ -5,6 +5,8 @@ from app.strategy.engine import Hedge, HedgeEngine, Leg
 from app.strategy.recovery import (
     RecoveryBook,
     RecoveryConfig,
+    step_catch_due,
+    step_catch_price,
     step_limit_price,
     step_recovery_shares,
 )
@@ -20,6 +22,16 @@ class StepStrategyTests(unittest.TestCase):
         self.assertEqual(step_limit_price(0.48), 0.48)
         self.assertEqual(step_limit_price(0.50), 0.50)
         self.assertIsNone(step_limit_price(0.85))
+
+    def test_unfilled_limit_is_bought_at_the_book_before_the_window(self):
+        self.assertEqual(step_catch_price(0.50), 0.50)
+        self.assertEqual(step_catch_price(0.62), 0.62)
+        self.assertEqual(step_catch_price(0.85), 0.85)
+        self.assertEqual(step_catch_price(0.85, cross=True), 0.87)
+        self.assertIsNone(step_catch_price(0.99))
+        self.assertIsNone(step_catch_price(None))
+        self.assertFalse(step_catch_due(694, 1000))
+        self.assertTrue(step_catch_due(695, 1000))
 
     def test_unhedged_loss_skips_one_market_then_enters(self):
         book = RecoveryBook(RecoveryConfig(), path=None)
@@ -138,6 +150,65 @@ class StepStrategyTests(unittest.TestCase):
         self.assertEqual([item.id for item in host.hedges], ["ec160776"])
         self.assertEqual(resting.close_reason, "CANCELLED")
         self.assertEqual(saved[0]["id"], "dd085fcd")
+
+
+class StepCatchBuyTest(unittest.IsolatedAsyncioTestCase):
+    def engine(self, ask: float):
+        from types import SimpleNamespace
+
+        from app.strategy.engine import HedgeEngine
+
+        eng = HedgeEngine.__new__(HedgeEngine)
+        eng.settings = SimpleNamespace(is_live=False)
+        eng.status_text = ""
+        eng.calls = []
+
+        async def buy(hedge, venue, price, rest=False, catch=False):
+            eng.calls.append((venue, price, rest, catch))
+            leg = hedge.pf_leg if venue == "pf" else hedge.pm_leg
+            leg.status = "FILLED"
+            leg.entry_price = price
+            leg.filled_shares = hedge.target_net
+
+        eng._buy_recovery_leg = buy
+        eng._step_ask = lambda hedge, venue: ask
+        eng._note_recovery_positions = lambda hedge: None
+        return eng
+
+    def resting(self, end: float) -> Hedge:
+        return Hedge(
+            id="step-1",
+            opened_at=0,
+            market_end=end,
+            pf_leg=Leg(
+                venue="predict",
+                direction="down",
+                token_or_market="m",
+                shares=36,
+                requested_shares=36,
+                entry_price=0.50,
+                status="SUBMITTED",
+                order_id="paper-rest-step-1-pf",
+            ),
+            pm_leg=Leg(venue="polymarket", direction="down", token_or_market="", status="SKIPPED"),
+            status="OPEN",
+            strategy_mode="RECOVERY",
+            limit_ceiling=0.50,
+            target_net=36,
+            venues="predict",
+        )
+
+    async def test_resting_half_is_kept_until_five_seconds_before_start(self):
+        eng = self.engine(0.62)
+        await eng._retry_step_limit(self.resting(1000), now=690)
+        self.assertEqual(eng.calls, [])
+
+    async def test_book_is_paid_when_the_half_limit_is_still_open(self):
+        eng = self.engine(0.62)
+        hedge = self.resting(1000)
+        await eng._retry_step_limit(hedge, now=695)
+        self.assertEqual(eng.calls, [("pf", 0.62, False, True)])
+        self.assertEqual(hedge.pf_leg.entry_price, 0.62)
 
 
 if __name__ == "__main__":
